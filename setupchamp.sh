@@ -1,780 +1,448 @@
 #!/usr/bin/env bash
+#
+# SetupChamp – opinionated post-install setup for CachyOS (KDE Plasma 6).
+#
+# Usage:   ./setupchamp.sh
+# Run it as your normal user from inside a running Plasma session (e.g. Konsole).
+# sudo is used where root privileges are required.
 
 set -Eeuo pipefail
 
 readonly SCRIPT_NAME=${0##*/}
-UPDATE_SUMMARY=''
-declare -a MENU_NAMES=(
-  "Brave Browser"
-  "Firefox"
-  "Git"
-  "Neovim "
-  "Visual Studio Code"
-  "Deskflow "
-  "ONLYOFFICE"
-  "Alacritty"
-  "Docker Engine"
-  "Fastfetch"
-  "Chris Titus Bash prompt"
-)
-declare -a MENU_IDS=(brave firefox git neovim vscode deskflow onlyoffice alacritty docker fastfetch christitus-prompt)
-declare -a SELECTED=()
+readonly LINUTIL_URL="https://github.com/ChrisTitusTech/linutil/releases/latest/download/linutil"
+readonly LINUTIL_REPO="https://github.com/ChrisTitusTech/linutil.git"
+readonly LINUTIL_ENTRIES=("Alacritty" "Bash Prompt" "Fastfetch")
+readonly HANABI_WALLPAPER="/usr/share/wallpapers/Next" # "Hanabi" = Plasma 6.8 default wallpaper
+readonly UI_LANG="en_US.UTF-8"
+readonly FORMAT_LANG="de_DE.UTF-8"
+readonly FORMAT_CATEGORIES=(LC_ADDRESS LC_MEASUREMENT LC_MONETARY LC_NAME LC_NUMERIC LC_PAPER LC_TELEPHONE LC_TIME)
+readonly PACKAGES=(brave-bin btop bat yay ncdu git curl)
+readonly ALACRITTY_FONT_SIZE="13.0"
 
-error() {
-  printf '%s: error: %s\n' "$SCRIPT_NAME" "$*" >&2
+WORKDIR=''
+SUDO_KEEPALIVE_PID=''
+BRAVE_DESKTOP='brave-browser.desktop'
+ALACRITTY_DESKTOP='Alacritty.desktop'
+declare -a WARNINGS=()
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+
+c_reset=$'\033[0m'; c_blue=$'\033[1;34m'; c_green=$'\033[1;32m'; c_yellow=$'\033[1;33m'; c_red=$'\033[1;31m'
+
+step()  { printf '\n%s==>%s %s\n' "$c_blue" "$c_reset" "$*"; }
+info()  { printf '    %s\n' "$*"; }
+ok()    { printf '    %s✔%s %s\n' "$c_green" "$c_reset" "$*"; }
+warn()  { printf '    %s!%s %s\n' "$c_yellow" "$c_reset" "$*" >&2; WARNINGS+=("$*"); }
+die()   { printf '%s%s: error:%s %s\n' "$c_red" "$SCRIPT_NAME" "$c_reset" "$*" >&2; exit 1; }
+
+confirm() { # confirm "Question" [default y|n]
+  local answer default=${2:-n} hint='[y/N]'
+  [[ $default == y ]] && hint='[Y/n]'
+  read -r -p "    $1 $hint " answer || answer=''
+  answer=${answer:-$default}
+  [[ $answer =~ ^[Yy]([Ee][Ss])?$ ]]
 }
 
-run_as_root() {
-  if (( EUID == 0 )); then
-    "$@"
-  elif command -v sudo >/dev/null 2>&1; then
-    sudo "$@"
-  else
-    error "Administrator privileges are required; run as root or install sudo."
-    return 1
-  fi
+cleanup() {
+  if [[ -n $SUDO_KEEPALIVE_PID ]]; then kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true; fi
+  if [[ -n $WORKDIR && -d $WORKDIR ]]; then rm -rf "$WORKDIR"; fi
+}
+trap cleanup EXIT
+trap 'die "Command failed on line $LINENO: $BASH_COMMAND"' ERR
+
+kset() { # kset <file> <group>[/<subgroup>...] <key> <value>
+  local file=$1 groups=$2 key=$3 value=$4 g
+  local -a args=(--file "$file") group_list=()
+  IFS='/' read -r -a group_list <<<"$groups"
+  for g in "${group_list[@]}"; do args+=(--group "$g"); done
+  kwriteconfig6 "${args[@]}" --key "$key" -- "$value"
 }
 
-detect_package_manager() {
-  local candidate
-  for candidate in apt-get dnf yum microdnf pacman zypper apk; do
-    if command -v "$candidate" >/dev/null 2>&1; then
-      printf '%s\n' "$candidate"
-      return 0
-    fi
+# toml_set <file> <section> <key> <value>
+# Sets key=value inside [section]; replaces an existing key or inserts it.
+toml_set() {
+  local file=$1 section=$2 key=$3 value=$4 tmp
+  tmp=$(mktemp)
+  awk -v sec="[$section]" -v key="$key" -v val="$value" '
+    function header(s,   l) { l = s; gsub(/[[:space:]]/, "", l); return (l ~ /^\[.*\]$/) ? l : "" }
+    function is_key(s) { return s ~ ("^[[:space:]]*" key "[[:space:]]*=") }
+    # Pass 1: does the section exist, and does it already contain the key?
+    NR == FNR {
+      h = header($0)
+      if (h != "") { insec = (h == sec); if (insec) has_sec = 1 }
+      else if (insec && is_key($0)) has_key = 1
+      next
+    }
+    # Pass 2: rewrite
+    FNR == 1 { insec = 0 }
+    {
+      h = header($0)
+      if (h != "") {
+        insec = (h == sec); print
+        if (insec && !has_key) print key " = " val
+        next
+      }
+      if (insec && is_key($0)) { if (!done) print key " = " val; done = 1; next }
+      print
+    }
+    END { if (!has_sec) printf "\n%s\n%s = %s\n", sec, key, val }
+  ' "$file" "$file" >"$tmp"
+  cat "$tmp" >"$file"
+  rm -f "$tmp"
+}
+
+# --------------------------------------------------------------------------
+# Pre-flight checks
+# --------------------------------------------------------------------------
+
+preflight() {
+  step "Pre-flight checks"
+  (( EUID != 0 )) || die "Do not run SetupChamp as root. Run it as your normal user (sudo is used when needed)."
+
+  [[ -r /etc/os-release ]] || die "/etc/os-release not found."
+  # shellcheck disable=SC1091
+  local os_id; os_id=$(. /etc/os-release && printf '%s' "${ID:-}")
+  [[ $os_id == cachyos ]] || die "SetupChamp is made exclusively for CachyOS (detected: '${os_id:-unknown}')."
+  ok "CachyOS detected"
+
+  [[ ${XDG_CURRENT_DESKTOP:-} == *KDE* ]] ||
+    die "Please run SetupChamp from inside a KDE Plasma session (e.g. in Konsole)."
+  [[ -n ${DBUS_SESSION_BUS_ADDRESS:-} ]] || die "No D-Bus session found – start SetupChamp from your Plasma desktop."
+  local tool
+  for tool in kwriteconfig6 qdbus6 busctl plasma-apply-wallpaperimage sudo; do
+    command -v "$tool" >/dev/null 2>&1 || die "Required tool '$tool' is missing."
   done
-  error "No supported package manager found (apt, dnf, yum, microdnf, pacman, zypper, apk)."
-  return 1
+  ok "KDE Plasma session detected"
+
+  [[ -t 0 && -t 1 ]] || die "SetupChamp needs an interactive terminal (linutil is a TUI)."
+
+  curl -fsSI --max-time 10 https://github.com >/dev/null 2>&1 || die "No internet connection (github.com unreachable)."
+  ok "Internet connection available"
+
+  info "Asking for your sudo password once..."
+  sudo -v || die "sudo authentication failed."
+  ( trap - ERR; set +e
+    while kill -0 "$$" 2>/dev/null; do sudo -n true 2>/dev/null; sleep 50; done ) &
+  SUDO_KEEPALIVE_PID=$!
+  ok "sudo ready"
+
+  WORKDIR=$(mktemp -d -t setupchamp.XXXXXX)
 }
 
-get_distribution_name() {
-  if [[ -r /etc/os-release ]]; then
-    (
-      . /etc/os-release
-      printf '%s' "${PRETTY_NAME:-${NAME:-Linux}}"
-    )
-  else
-    printf 'Linux (unknown distribution)'
-  fi
-}
-
-count_lines() {
-  awk 'END { print NR + 0 }'
-}
-
-count_pending_updates() {
-  local output status
-  case "$PACKAGE_MANAGER" in
-    apt-get)
-      run_as_root apt-get -s upgrade | awk '/^Inst / { count++ } END { print count + 0 }'
-      ;;
-    dnf)
-      run_as_root dnf -q repoquery --upgrades --queryformat '%{name}' | sort -u | count_lines
-      ;;
-    yum)
-      if output=$(run_as_root yum -q check-update); then
-        status=0
-      else
-        status=$?
-      fi
-      if (( status != 0 && status != 100 )); then
-        return "$status"
-      fi
-      printf '%s\n' "$output" |
-        awk 'NF >= 3 && $1 !~ /^(Loaded|Last|Obsoleting)/ { count++ } END { print count + 0 }'
-      ;;
-    microdnf)
-      run_as_root microdnf repoquery --upgrades --queryformat '%{name}' | sort -u | count_lines
-      ;;
-    pacman)
-      run_as_root pacman -Qu | count_lines
-      ;;
-    zypper)
-      run_as_root zypper --no-refresh --non-interactive list-updates |
-        awk 'BEGIN { rows=0 } /^[[:space:]]*v[[:space:]]*\|/ { rows++ } END { print rows + 0 }'
-      ;;
-    apk)
-      run_as_root apk version -l '<' | awk 'NF { count++ } END { print count + 0 }'
-      ;;
-  esac
-}
-
-pending_update_count() {
-  if count_pending_updates; then
-    return 0
-  fi
-  error "Could not determine the pending package count; continuing with the system upgrade."
-  printf 'unknown\n'
-}
+# --------------------------------------------------------------------------
+# System & packages
+# --------------------------------------------------------------------------
 
 update_system() {
-  local pending
-  printf 'Refreshing package metadata and checking for updates...\n'
-  case "$PACKAGE_MANAGER" in
-    apt-get)
-      run_as_root apt-get update
-      pending=$(pending_update_count)
-      run_as_root apt-get upgrade -y
-      ;;
-    dnf)
-      run_as_root dnf makecache --refresh
-      pending=$(pending_update_count)
-      run_as_root dnf upgrade --refresh -y
-      ;;
-    yum)
-      run_as_root yum makecache
-      pending=$(pending_update_count)
-      run_as_root yum update -y
-      ;;
-    microdnf)
-      run_as_root microdnf makecache
-      pending=$(pending_update_count)
-      run_as_root microdnf update -y
-      ;;
-    pacman)
-      pending=$(pending_update_count)
-      run_as_root pacman -Syu --noconfirm
-      ;;
-    zypper)
-      run_as_root zypper --non-interactive refresh
-      pending=$(pending_update_count)
-      run_as_root zypper --non-interactive update
-      ;;
-    apk)
-      run_as_root apk update
-      pending=$(pending_update_count)
-      run_as_root apk upgrade
-      ;;
-  esac
-  UPDATE_SUMMARY="System update completed successfully. Packages upgraded (pre-upgrade count): $pending"
-  printf '\n%s\n\n' "$UPDATE_SUMMARY"
-}
-
-package_name() {
-  local program=$1
-  case "$program:$PACKAGE_MANAGER" in
-    brave:*) printf 'brave-browser\n' ;;
-    firefox:apt-get) printf 'firefox-esr\n' ;;
-    firefox:dnf|firefox:yum|firefox:microdnf|firefox:pacman|firefox:apk) printf 'firefox\n' ;;
-    firefox:zypper) printf 'MozillaFirefox\n' ;;
-    git:*) printf 'git\n' ;;
-    neovim:*) printf 'neovim\n' ;;
-    deskflow:*) printf 'deskflow\n' ;;
-    alacritty:*) printf 'alacritty\n' ;;
-    docker:apt-get) printf 'docker.io\n' ;;
-    docker:*) printf 'docker\n' ;;
-    fastfetch:*) printf 'fastfetch\n' ;;
-    *) error "No package mapping for '$program' on $PACKAGE_MANAGER."; return 1 ;;
-  esac
+  step "Updating the system (pacman -Syu)"
+  sudo pacman -Syu --noconfirm
+  ok "System is up to date"
 }
 
 install_packages() {
-  local package=$1
-  case "$PACKAGE_MANAGER" in
-    apt-get) run_as_root apt-get install -y "$package" ;;
-    dnf) run_as_root dnf install -y "$package" ;;
-    yum) run_as_root yum install -y "$package" ;;
-    microdnf) run_as_root microdnf install -y "$package" ;;
-    pacman) run_as_root pacman -S --needed --noconfirm "$package" ;;
-    zypper) run_as_root zypper --non-interactive install "$package" ;;
-    apk) run_as_root apk add "$package" ;;
-  esac
+  step "Installing packages: ${PACKAGES[*]}"
+  sudo pacman -S --needed --noconfirm "${PACKAGES[@]}"
+
+  local f
+  if [[ ! -f /usr/share/applications/$BRAVE_DESKTOP ]]; then
+    f=$(find /usr/share/applications -maxdepth 1 -iname 'brave*.desktop' -printf '%f\n' 2>/dev/null | head -n 1)
+    [[ -n $f ]] && BRAVE_DESKTOP=$f || warn "Brave desktop file not found."
+  fi
+  ok "Packages installed (Brave launcher: $BRAVE_DESKTOP)"
 }
 
-install_brave_from_vendor_repo() {
-  case "$PACKAGE_MANAGER" in
-    apt-get)
-      run_as_root apt-get install -y curl ca-certificates gnupg
-      local key_file
-      key_file=$(mktemp)
-      if ! curl -fsSL https://brave-browser-apt-release.s3.brave.com/brave-core.asc |
-        gpg --dearmor >"$key_file"; then
-        rm -f "$key_file"
-        error "Could not download Brave's signing key."
-        return 1
-      fi
-      run_as_root install -m 0644 "$key_file" /usr/share/keyrings/brave-browser-archive-keyring.gpg
-      rm -f "$key_file"
-      printf '%s\n' \
-        'deb [signed-by=/usr/share/keyrings/brave-browser-archive-keyring.gpg] https://brave-browser-apt-release.s3.brave.com/ stable main' |
-        run_as_root tee /etc/apt/sources.list.d/brave-browser-release.list >/dev/null
-      run_as_root apt-get update
-      install_packages brave-browser
-      ;;
-    dnf|yum|microdnf)
-      run_as_root mkdir -p /etc/yum.repos.d
-      printf '%s\n' \
-        '[brave-browser]' \
-        'name=Brave Browser' \
-        'baseurl=https://brave-browser-rpm-release.s3.brave.com/$basearch' \
-        'enabled=1' \
-        'gpgcheck=1' \
-        'gpgkey=https://brave-browser-rpm-release.s3.brave.com/brave-core.asc' |
-        run_as_root tee /etc/yum.repos.d/brave-browser.repo >/dev/null
-      install_packages brave-browser
-      ;;
-      zypper)
-        if ! run_as_root zypper --non-interactive repos --uri |
-          grep -Fq 'brave-browser-rpm-release.s3.brave.com'; then
-          run_as_root zypper --non-interactive addrepo --refresh \
-            https://brave-browser-rpm-release.s3.brave.com/x86_64 brave-browser
-        fi
-        install_packages brave-browser
-      ;;
-    *)
-      return 1
-      ;;
-  esac
-}
+# --------------------------------------------------------------------------
+# Locale: English UI, German formats
+# --------------------------------------------------------------------------
 
-install_brave_from_flatpak() {
-  install_flatpak_app com.brave.Browser
-}
-
-install_flatpak_app() {
-  local app_id=$1
-  if ! command -v flatpak >/dev/null 2>&1; then
-    install_packages flatpak
-  fi
-  if ! command -v flatpak >/dev/null 2>&1; then
-    error "Flatpak is not available after installation."
-    return 1
-  fi
-  run_as_root flatpak remote-add --if-not-exists --system flathub \
-    https://flathub.org/repo/flathub.flatpakrepo
-  run_as_root flatpak install --system --assumeyes flathub "$app_id"
-}
-
-install_vscode_from_vendor_repo() {
-  local key_file
-  case "$PACKAGE_MANAGER" in
-    apt-get)
-      if ! run_as_root apt-get install -y curl ca-certificates gnupg; then
-        return 1
-      fi
-      key_file=$(mktemp)
-      if ! curl -fsSL https://packages.microsoft.com/keys/microsoft.asc |
-        gpg --dearmor >"$key_file"; then
-        rm -f "$key_file"
-        error "Could not download Microsoft's package signing key."
-        return 1
-      fi
-      if ! run_as_root install -m 0644 "$key_file" /usr/share/keyrings/microsoft.gpg; then
-        rm -f "$key_file"
-        return 1
-      fi
-      rm -f "$key_file"
-      if ! printf '%s\n' \
-        'deb [arch=amd64,arm64,armhf signed-by=/usr/share/keyrings/microsoft.gpg] https://packages.microsoft.com/repos/code stable main' |
-        run_as_root tee /etc/apt/sources.list.d/vscode.list >/dev/null; then
-        return 1
-      fi
-      if ! run_as_root apt-get update; then
-        return 1
-      fi
-      install_packages code || return 1
-      ;;
-    dnf|yum)
-      if ! run_as_root rpm --import https://packages.microsoft.com/keys/microsoft.asc; then
-        return 1
-      fi
-      if ! run_as_root mkdir -p /etc/yum.repos.d; then
-        return 1
-      fi
-      if ! printf '%s\n' \
-        '[code]' \
-        'name=Visual Studio Code' \
-        'baseurl=https://packages.microsoft.com/yumrepos/vscode' \
-        'enabled=1' \
-        'gpgcheck=1' \
-        'gpgkey=https://packages.microsoft.com/keys/microsoft.asc' |
-        run_as_root tee /etc/yum.repos.d/vscode.repo >/dev/null; then
-        return 1
-      fi
-      install_packages code || return 1
-      ;;
-    *)
-      return 1
-      ;;
-  esac
-}
-
-install_vscode() {
-  if [[ $PACKAGE_MANAGER == apt-get || $PACKAGE_MANAGER == dnf || $PACKAGE_MANAGER == yum ]]; then
-    if install_vscode_from_vendor_repo; then
-      return 0
-    fi
-    printf 'Native VS Code installation failed; trying the official Flatpak instead.\n' >&2
-  fi
-  install_flatpak_app com.visualstudio.code
-}
-
-install_alacritty_settings() {
-  local config_dir temp_dir backup_dir url
-  config_dir="$HOME/.config/alacritty"
-  temp_dir=$(mktemp -d)
-
-  for url in \
-    https://raw.githubusercontent.com/ChrisTitusTech/dwm-titus/main/config/alacritty/alacritty.toml \
-    https://raw.githubusercontent.com/ChrisTitusTech/dwm-titus/main/config/alacritty/keybinds.toml \
-    https://raw.githubusercontent.com/ChrisTitusTech/dwm-titus/main/config/alacritty/nordic.toml; do
-    if ! fetch_file "$url" "$temp_dir/${url##*/}"; then
-      rm -rf "$temp_dir"
-      error "Could not download the Chris Titus Alacritty settings."
-      return 1
-    fi
-  done
-
-  # Alacritty 0.13 expects imports at the top level, not under the newer [general] section.
-  # Use the included Nordic theme and start in a larger window instead of importing a desktop-only theme.
-  if ! sed \
-    -e '/^\[general\]$/d' \
-    -e '/^working_directory = "None"$/d' \
-    -e 's/active-theme\.toml/nordic.toml/' \
-    -e 's/^columns = 100$/columns = 140/' \
-    -e 's/^lines = 30$/lines = 42/' \
-    "$temp_dir/alacritty.toml" >"$temp_dir/alacritty.toml.new"; then
-    rm -rf "$temp_dir"
-    error "Could not prepare the downloaded Alacritty settings."
-    return 1
-  fi
-  mv "$temp_dir/alacritty.toml.new" "$temp_dir/alacritty.toml"
-
-  mkdir -p "$HOME/.config"
-  if [[ -e $config_dir || -L $config_dir ]]; then
-    backup_dir="$config_dir.backup.$(date +%Y%m%d%H%M%S)"
-    if ! mv "$config_dir" "$backup_dir"; then
-      rm -rf "$temp_dir"
-      error "Could not back up the existing Alacritty configuration."
-      return 1
-    fi
-    printf 'Existing Alacritty settings backed up to %s\n' "$backup_dir"
-  fi
-  if ! mv "$temp_dir" "$config_dir"; then
-    error "Could not install the Alacritty settings."
-    return 1
-  fi
-}
-
-install_docker() {
-  install_packages "$(package_name docker)"
-  if command -v systemctl >/dev/null 2>&1; then
-    run_as_root systemctl enable --now docker
-  elif command -v rc-update >/dev/null 2>&1 && command -v service >/dev/null 2>&1; then
-    run_as_root rc-update add docker default
-    run_as_root service docker start
-  else
-    printf 'Docker was installed, but this init system could not be configured automatically.\n' >&2
-  fi
-  printf 'Docker is installed. Using it without sudo requires manual docker-group setup and a new login.\n'
-}
-
-install_fastfetch() {
-  if install_packages "$(package_name fastfetch)"; then
-    return 0
-  fi
-  printf 'Native Fastfetch installation failed; trying the official GitHub release.\n' >&2
-  install_fastfetch_from_github
-}
-
-install_fastfetch_from_github() {
-  local workdir api_file asset tag url arch archive_path binary
-  workdir=$(mktemp -d)
-  api_file="$workdir/release.json"
-  if ! fetch_file https://api.github.com/repos/fastfetch-cli/fastfetch/releases/latest "$api_file"; then
-    rm -rf "$workdir"
-    error "Could not query the latest Fastfetch release from GitHub."
-    return 1
-  fi
-  case "$(uname -m)" in
-    x86_64|amd64) arch=amd64 ;;
-    aarch64|arm64) arch=aarch64 ;;
-    *)
-      rm -rf "$workdir"
-      error "Fastfetch GitHub fallback does not support architecture $(uname -m)."
-      return 1
-      ;;
-  esac
-  tag=$(sed -n 's/.*"tag_name":"\([^"]*\)".*/\1/p' "$api_file" | head -n 1)
-  asset=$(grep -oE "\"name\"[[:space:]]*:[[:space:]]*\"fastfetch-linux-${arch}[^\\\"]*\\.tar\\.gz\"" \
-    "$api_file" | head -n 1 | sed -E 's/^.*"name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')
-  if [[ -z $tag || -z $asset ]]; then
-    rm -rf "$workdir"
-    error "No matching Linux archive was found in the latest Fastfetch release."
-    return 1
-  fi
-  url="https://github.com/fastfetch-cli/fastfetch/releases/download/$tag/$asset"
-  if ! fetch_file "$url" "$workdir/fastfetch.tar.gz"; then
-    rm -rf "$workdir"
-    error "Could not download a valid Fastfetch archive."
-    return 1
-  fi
-  archive_path=$(tar -tzf "$workdir/fastfetch.tar.gz" |
-    awk '$0 == "fastfetch" || $0 ~ /\/fastfetch$/ { print; exit }')
-  if [[ -z $archive_path || $archive_path == /* || $archive_path == *../* ]]; then
-    rm -rf "$workdir"
-    error "The Fastfetch archive does not contain a safe binary path."
-    return 1
-  fi
-  if ! tar -xzf "$workdir/fastfetch.tar.gz" -C "$workdir" "$archive_path"; then
-    rm -rf "$workdir"
-    error "Could not extract Fastfetch from the GitHub archive."
-    return 1
-  fi
-  binary="$workdir/$archive_path"
-  if [[ ! -f $binary || ! -x $binary ]]; then
-    rm -rf "$workdir"
-    error "Fastfetch archive contained no executable binary."
-    return 1
-  fi
-  if ! run_as_root install -m 0755 "$binary" /usr/local/bin/fastfetch; then
-    rm -rf "$workdir"
-    error "Could not install Fastfetch in /usr/local/bin."
-    return 1
-  fi
-  rm -rf "$workdir"
-}
-
-install_meslo_nerd_font() {
-  local workdir font_archive font_dir font_extract
-  if ! command -v fc-list >/dev/null 2>&1 && ! install_packages fontconfig; then
-    error "Could not install fontconfig."
-    return 1
-  fi
-  if ! command -v fc-list >/dev/null 2>&1; then
-    error "Font installation requires fontconfig."
-    return 1
-  fi
-  if fc-list :family 2>/dev/null | grep -qi 'MesloLGS Nerd Font Mono'; then
-    return 0
-  fi
-  if ! command -v unzip >/dev/null 2>&1 && ! install_packages unzip; then
-    error "Could not install unzip for the Meslo Nerd Font."
-    return 1
-  fi
-  if ! command -v unzip >/dev/null 2>&1; then
-    error "Font installation requires unzip."
-    return 1
-  fi
-
-  workdir=$(mktemp -d)
-  font_archive="$workdir/Meslo.zip"
-  font_extract="$workdir/fonts"
-  mkdir -p "$font_extract"
-  if ! fetch_file \
-    https://github.com/ryanoasis/nerd-fonts/releases/latest/download/Meslo.zip \
-    "$font_archive"; then
-    rm -rf "$workdir"
-    error "Could not download the Meslo Nerd Font."
-    return 1
-  fi
-  if ! unzip -q "$font_archive" -d "$font_extract"; then
-    rm -rf "$workdir"
-    error "Could not extract the Meslo Nerd Font."
-    return 1
-  fi
-  if ! find "$font_extract" -type f -iname '*.ttf' -print -quit | grep -q .; then
-    rm -rf "$workdir"
-    error "The Nerd Font archive contained no TrueType font files."
-    return 1
-  fi
-  font_dir="$HOME/.local/share/fonts/MesloLGSNerdFontMono"
-  mkdir -p "$font_dir"
-  if ! find "$font_extract" -type f -iname '*.ttf' -exec cp -f '{}' "$font_dir/" \;; then
-    rm -rf "$workdir"
-    error "Could not install the Meslo Nerd Font files."
-    return 1
-  fi
-  if ! fc-cache -f >/dev/null; then
-    rm -rf "$workdir"
-    error "Could not refresh the user font cache."
-    return 1
-  fi
-  rm -rf "$workdir"
-  printf 'MesloLGS Nerd Font Mono installed.\n'
-}
-
-install_christitus_prompt() {
-  local workdir repository backup destination
-  local installer
-  workdir=$(mktemp -d)
-  repository="$workdir/mybash"
-  destination="$HOME/.local/share/mybash"
-
-  if ! command -v git >/dev/null 2>&1; then
-    install_packages "$(package_name git)"
-  fi
-  if ! git init -q "$repository" ||
-    ! git -C "$repository" remote add origin https://github.com/ChrisTitusTech/mybash.git ||
-    ! git -C "$repository" fetch --quiet --depth 1 origin b96e064f232e056efb413baa396e1c5320f8f950 ||
-    ! git -C "$repository" checkout --quiet --detach FETCH_HEAD; then
-    rm -rf "$workdir"
-    error "Could not download the Chris Titus Bash prompt configuration."
-    return 1
-  fi
-
-  if ! command -v starship >/dev/null 2>&1 && [[ ! -x $HOME/.local/bin/starship ]]; then
-    installer=$(mktemp)
-    if ! fetch_file https://starship.rs/install.sh "$installer"; then
-      rm -f "$installer"
-      rm -rf "$workdir"
-      error "Could not download the Starship installer."
-      return 1
-    fi
-    mkdir -p "$HOME/.local/bin"
-    if ! sh "$installer" -y -b "$HOME/.local/bin"; then
-      rm -f "$installer"
-      rm -rf "$workdir"
-      error "Starship installation failed."
-      return 1
-    fi
-    rm -f "$installer"
-  fi
-
-  if ! install_meslo_nerd_font; then
-    rm -rf "$workdir"
-    return 1
-  fi
-  rm -rf "$workdir"
-
-  # Preserve the user's existing configuration and repository before linking the selected prompt.
-  if [[ -e $HOME/.bashrc || -L $HOME/.bashrc ]]; then
-    backup="$HOME/.bashrc.backup.$(date +%Y%m%d%H%M%S).$$"
-    if ! cp -L "$HOME/.bashrc" "$backup"; then
-      rm -rf "$workdir"
-      error "Could not back up ~/.bashrc."
-      return 1
-    fi
-    printf 'Existing Bash configuration backed up to %s\n' "$backup"
-  fi
-  if [[ -e $HOME/.config/starship.toml || -L $HOME/.config/starship.toml ]]; then
-    backup="$HOME/.config/starship.toml.backup.$(date +%Y%m%d%H%M%S).$$"
-    if ! cp -L "$HOME/.config/starship.toml" "$backup"; then
-      rm -rf "$workdir"
-      error "Could not back up ~/.config/starship.toml."
-      return 1
-    fi
-  fi
-  if [[ -e $destination || -L $destination ]]; then
-    backup="$destination.backup.$(date +%Y%m%d%H%M%S).$$"
-    if ! mv "$destination" "$backup"; then
-      rm -rf "$workdir"
-      error "Could not back up the existing mybash directory."
-      return 1
-    fi
-  fi
-  mkdir -p "$(dirname "$destination")" "$HOME/.config" "$HOME/.local/bin"
-  if ! mv "$repository" "$destination"; then
-    rm -rf "$workdir"
-    error "Could not install the Chris Titus Bash prompt files."
-    return 1
-  fi
-  rm -rf "$workdir"
-  {
-    printf 'export PATH="$HOME/.local/bin:$PATH"\n'
-    cat "$destination/.bashrc"
-  } >"$destination/.bashrc.new"
-  mv "$destination/.bashrc.new" "$destination/.bashrc"
-  rm -f "$HOME/.bashrc" "$HOME/.config/starship.toml"
-  ln -sfn "$destination/.bashrc" "$HOME/.bashrc"
-  ln -sfn "$destination/starship.toml" "$HOME/.config/starship.toml"
-  if [[ -f $HOME/.bash_profile ]]; then
-    backup="$HOME/.bash_profile"
-  else
-    backup="$HOME/.profile"
-  fi
-  if ! grep -Fq 'export PATH="$HOME/.local/bin:$PATH"' "$backup" 2>/dev/null; then
-    printf '\n# Add user-installed command-line tools to PATH.\nexport PATH="$HOME/.local/bin:$PATH"\n' >>"$backup"
-  fi
-  printf 'Chris Titus Bash prompt installed. Restart Bash to apply it.\n'
-}
-
-fetch_file() {
-  local url=$1
-  local destination=$2
-  if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
-    if ! install_packages curl; then
-      error "Could not install curl or find wget for downloading $url."
-      return 1
-    fi
-  fi
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "$url" -o "$destination"
-  elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$destination" "$url"
-  else
-    error "GitHub fallback requires curl or wget."
-    return 1
-  fi
-}
-
-install_program() {
-  local program=$1
-  local package
-  case "$program" in
-    brave)
-      if [[ $PACKAGE_MANAGER == apt-get || $PACKAGE_MANAGER == dnf ||
-        $PACKAGE_MANAGER == yum || $PACKAGE_MANAGER == microdnf ||
-        $PACKAGE_MANAGER == zypper ]]; then
-        if [[ $PACKAGE_MANAGER == zypper && $(uname -m) != x86_64 ]]; then
-          install_brave_from_flatpak
-        else
-          install_brave_from_vendor_repo
-        fi
+configure_locale() {
+  step "Locale: English language, German formats (time, numbers, currency, ...)"
+  local loc changed=0
+  for loc in "$UI_LANG" "$FORMAT_LANG"; do
+    if ! grep -qE "^${loc//./\\.} UTF-8" /etc/locale.gen; then
+      if grep -qE "^#[[:space:]]*${loc//./\\.} UTF-8" /etc/locale.gen; then
+        sudo sed -i -E "s/^#[[:space:]]*(${loc//./\\.} UTF-8)/\1/" /etc/locale.gen
       else
-        install_brave_from_flatpak
+        printf '%s UTF-8\n' "$loc" | sudo tee -a /etc/locale.gen >/dev/null
       fi
-      ;;
-    vscode) install_vscode ;;
-    deskflow)
-      if ! install_packages "$(package_name "$program")"; then
-        printf 'Deskflow is not available from this distro repository; trying Flathub.\n' >&2
-        install_flatpak_app org.deskflow.deskflow
-      fi
-      ;;
-    onlyoffice) install_flatpak_app org.onlyoffice.desktopeditors ;;
-    alacritty)
-      install_packages "$(package_name "$program")"
-      install_meslo_nerd_font
-      install_alacritty_settings
-      ;;
-    docker) install_docker ;;
-    fastfetch) install_fastfetch ;;
-    christitus-prompt) install_christitus_prompt ;;
-    *)
-      package=$(package_name "$program")
-      install_packages "$package"
-      ;;
-  esac
-}
-
-show_menu() {
-  local index selected
-  printf '\033[2J\033[H'
-  printf '%s\n\n' "$UPDATE_SUMMARY"
-  printf 'Choose programs: Up/Down to move, Space to toggle, Enter to continue, q to quit.\n\n'
-  for index in "${!MENU_NAMES[@]}"; do
-    selected=' '
-    [[ ${SELECTED[index]:-0} == 1 ]] && selected='x'
-    if (( index == MENU_INDEX )); then
-      printf ' > [%s] %s\n' "$selected" "${MENU_NAMES[index]}"
-    else
-      printf '   [%s] %s\n' "$selected" "${MENU_NAMES[index]}"
+      changed=1
     fi
   done
-}
-
-confirm_and_install() {
-  local index input
-  local selected_count=0
-  for index in "${!MENU_NAMES[@]}"; do
-    if [[ ${SELECTED[index]:-0} == 1 ]]; then
-      ((selected_count += 1))
-      printf '  - %s\n' "${MENU_NAMES[index]}"
-    fi
-  done
-  if (( selected_count == 0 )); then
-    printf 'No programs selected.\n'
-    return 0
+  if (( changed )) || ! locale -a 2>/dev/null | grep -qi '^de_DE\.utf8$'; then
+    sudo locale-gen
   fi
 
-  printf '\nInstall the selected programs? [y/N] '
-  if ! IFS= read -r input || [[ ! $input =~ ^[Yy]([Ee][Ss])?$ ]]; then
-    printf 'Installation cancelled.\n'
-    return 0
-  fi
+  local -a assignments=("LANG=$UI_LANG")
+  local cat
+  for cat in "${FORMAT_CATEGORIES[@]}"; do assignments+=("$cat=$FORMAT_LANG"); done
+  sudo localectl set-locale "${assignments[@]}"
+  ok "System locale: ${assignments[*]}"
 
-  for index in "${!MENU_IDS[@]}"; do
-    if [[ ${SELECTED[index]:-0} == 1 ]]; then
-      printf '\nInstalling %s...\n' "${MENU_NAMES[index]}"
-      install_program "${MENU_IDS[index]}"
-    fi
-  done
-  printf '\nSelected program installation completed.\n'
+  # Plasma's own region settings (System Settings > Region & Language)
+  kset plasma-localerc Formats LANG "$UI_LANG"
+  for cat in "${FORMAT_CATEGORIES[@]}"; do kset plasma-localerc Formats "$cat" "$FORMAT_LANG"; done
+  kset plasma-localerc Translations LANGUAGE "en_US"
+  ok "Plasma region settings written"
 }
 
-select_programs() {
-  local input token index key sequence original_tty
-  local -a choices=()
-  MENU_INDEX=0
+# --------------------------------------------------------------------------
+# linutil (Chris Titus Tech): Alacritty, Bash Prompt, Fastfetch
+# --------------------------------------------------------------------------
 
-  if [[ -t 0 && -t 1 ]]; then
-    original_tty=$(stty -g)
-    trap 'stty "$original_tty" 2>/dev/null || true; printf "\033[?25h"; exit 130' INT TERM HUP
-    stty -echo -icanon min 1 time 0
-    printf '\033[?25l'
-    while true; do
-      show_menu
-      if ! IFS= read -r -s -N 1 key; then
+linutil_results_ok() {
+  command -v alacritty >/dev/null 2>&1 &&
+    [[ -f $HOME/.config/alacritty/alacritty.toml ]] &&
+    [[ -f $HOME/.local/share/mybash/.bashrc ]] &&
+    command -v starship >/dev/null 2>&1 &&
+    command -v fastfetch >/dev/null 2>&1 &&
+    [[ -f $HOME/.config/fastfetch/config.jsonc ]]
+}
+
+run_linutil_tui() {
+  local bin="$WORKDIR/linutil" cfg="$WORKDIR/linutil.toml" entries='' e
+  info "Downloading linutil..."
+  curl -fsSL "$LINUTIL_URL" -o "$bin" || return 1
+  chmod +x "$bin"
+
+  for e in "${LINUTIL_ENTRIES[@]}"; do entries+="\"$e\", "; done
+  cat >"$cfg" <<EOF
+auto_execute = [ ${entries%, } ]
+skip_confirmation = true
+size_bypass = true
+EOF
+
+  printf '\n'
+  info "linutil will now run: ${LINUTIL_ENTRIES[*]}"
+  info "  - If asked, enter your sudo password inside linutil."
+  info "  - When the job is finished, press ${c_green}Enter${c_reset} and then ${c_green}q${c_reset} to leave linutil."
+  local dummy
+  read -r -p "    Press Enter to start linutil... " dummy || true
+  # SHELL=bash so the Fastfetch entry configures ~/.bashrc (CachyOS defaults to fish).
+  ( cd "$WORKDIR" && SHELL=/usr/bin/bash "$bin" --config "$cfg" )
+}
+
+run_linutil_headless() {
+  # Fallback: run the very same linutil scripts directly, without the TUI.
+  local repo="$WORKDIR/linutil-src" dir script
+  info "Cloning linutil scripts..."
+  git clone --quiet --depth 1 "$LINUTIL_REPO" "$repo" || return 1
+  dir="$repo/core/tabs/applications-setup"
+  for script in alacritty-setup.sh mybash-setup.sh fastfetch-setup.sh; do
+    info "Running linutil script: $script"
+    ( cd "$dir" && SHELL=/usr/bin/bash sh "./$script" ) || return 1
+  done
+}
+
+setup_linutil() {
+  step "Installing Alacritty, Chris Titus Bash prompt and Fastfetch via linutil"
+  run_linutil_tui || warn "linutil exited with an error."
+  if ! linutil_results_ok; then
+    warn "linutil did not finish all tasks."
+    if confirm "Run the same linutil scripts without the TUI instead?" y; then
+      run_linutil_headless || die "linutil scripts failed."
+    fi
+  fi
+  linutil_results_ok || die "Alacritty / Bash prompt / Fastfetch setup is incomplete."
+  ok "linutil tasks completed"
+}
+
+configure_alacritty() {
+  step "Configuring Alacritty (maximized, font size ${ALACRITTY_FONT_SIZE%.0})"
+  local cfg="$HOME/.config/alacritty/alacritty.toml"
+  # linutil ships nordic.toml, but CTT's alacritty.toml imports active-theme.toml (dwm-titus only).
+  sed -i \
+    -e 's|active-theme\.toml|nordic.toml|' \
+    -e '/^[[:space:]]*working_directory[[:space:]]*=[[:space:]]*"None"/d' \
+    "$cfg"
+  toml_set "$cfg" window startup_mode '"Maximized"'
+  toml_set "$cfg" font size "$ALACRITTY_FONT_SIZE"
+  ok "Alacritty config updated: $cfg"
+}
+
+configure_bash() {
+  step "Configuring Bash (Chris Titus prompt, fastfetch, cat -> bat)"
+  local mybash="$HOME/.local/share/mybash/.bashrc"
+  # Replace linutil's symlink with a small wrapper so our additions survive mybash updates.
+  rm -f "$HOME/.bashrc"
+  cat >"$HOME/.bashrc" <<'EOF'
+# ~/.bashrc – generated by SetupChamp
+
+# Chris Titus Tech "mybash" (installed via linutil; includes starship prompt and fastfetch)
+if [ -f "$HOME/.local/share/mybash/.bashrc" ]; then
+	. "$HOME/.local/share/mybash/.bashrc"
+fi
+
+# SetupChamp additions
+alias cat='bat --paging=never'
+EOF
+  [[ -f $mybash ]] || warn "$mybash not found."
+  ok "~/.bashrc written"
+
+  local current_shell
+  current_shell=$(getent passwd "$USER" | cut -d: -f7)
+  if [[ ${current_shell##*/} != bash ]]; then
+    sudo chsh -s /usr/bin/bash "$USER"
+    ok "Login shell changed from $current_shell to /usr/bin/bash"
+  else
+    ok "Login shell is already bash"
+  fi
+}
+
+create_github_dir() {
+  step "Creating ~/Github"
+  mkdir -p "$HOME/Github"
+  ok "$HOME/Github"
+}
+
+# --------------------------------------------------------------------------
+# KDE Plasma
+# --------------------------------------------------------------------------
+
+configure_virtual_desktops() {
+  step "Virtual desktops: 4 desktops in one row"
+  local iface=org.kde.KWin.VirtualDesktopManager path=/VirtualDesktopManager count
+  if count=$(busctl --user get-property org.kde.KWin "$path" "$iface" count 2>/dev/null | awk '{print $2}') &&
+    [[ $count =~ ^[0-9]+$ ]]; then
+    while (( count < 4 )); do
+      if ! busctl --user call org.kde.KWin "$path" "$iface" createDesktop us "$count" "Desktop $((count + 1))" >/dev/null; then
+        warn "Could not create virtual desktop $((count + 1)) via D-Bus – writing kwinrc instead."
+        kset kwinrc Desktops Number 4
         break
       fi
-      case "$key" in
-        $'\x1b')
-          sequence=''
-          IFS= read -r -s -n 2 -t 0.1 sequence || true
-          case "$sequence" in
-            '[A')
-              if (( MENU_INDEX > 0 )); then
-                MENU_INDEX=$((MENU_INDEX - 1))
-              fi
-              ;;
-            '[B')
-              if (( MENU_INDEX < ${#MENU_NAMES[@]} - 1 )); then
-                MENU_INDEX=$((MENU_INDEX + 1))
-              fi
-              ;;
-          esac
-          ;;
-        ' ')
-          if [[ ${SELECTED[MENU_INDEX]:-0} == 1 ]]; then
-            SELECTED[MENU_INDEX]=0
-          else
-            SELECTED[MENU_INDEX]=1
-          fi
-          ;;
-        $'\n'|$'\r') break ;;
-        q|Q)
-          SELECTED=()
-          break
-          ;;
-      esac
+      count=$((count + 1))
     done
-    stty "$original_tty"
-    trap - INT TERM HUP
-    printf '\033[?25h\033[2J\033[H'
+    busctl --user set-property org.kde.KWin "$path" "$iface" rows u 1 2>/dev/null ||
+      kset kwinrc Desktops Rows 1
+    ok "KWin now has $count virtual desktops"
   else
-    printf 'Choose programs by number (comma-separated), or q to quit:\n'
-    for index in "${!MENU_NAMES[@]}"; do
-      printf '  %d) %s\n' "$((index + 1))" "${MENU_NAMES[index]}"
-    done
-    printf '> '
-    if ! IFS= read -r input; then
-      printf '\nNo selection received; skipping program installation.\n'
-      return 0
-    fi
-    if [[ $input == q || $input == Q ]]; then
-      return 0
-    fi
-    IFS=', ' read -r -a choices <<< "$input"
-    for token in "${choices[@]}"; do
-      if [[ ! $token =~ ^[0-9]+$ ]] || (( token < 1 || token > ${#MENU_NAMES[@]} )); then
-        error "Invalid menu choice '$token'."
-        return 1
-      fi
-      SELECTED[token-1]=1
-    done
+    kset kwinrc Desktops Number 4
+    kset kwinrc Desktops Rows 1
+    warn "KWin D-Bus not reachable – desktops written to kwinrc (active after re-login)."
   fi
-  printf 'Selected programs:\n'
-  confirm_and_install
+}
+
+configure_panel() {
+  step "Panel: top, not floating, pager next to the start button, Brave pinned"
+  local js out
+  js=$(cat <<EOF
+var braveLauncher = "applications:${BRAVE_DESKTOP}";
+var kickoffIcon = "";
+var launchers = [];
+var old = panels();
+for (var i = 0; i < old.length; i++) {
+  var ws = old[i].widgets();
+  for (var j = 0; j < ws.length; j++) {
+    var w = ws[j];
+    if (w.type === "org.kde.plasma.kickoff" && !kickoffIcon) {
+      w.currentConfigGroup = ["General"];
+      kickoffIcon = String(w.readConfig("icon", ""));
+    }
+    if ((w.type === "org.kde.plasma.icontasks" || w.type === "org.kde.plasma.taskmanager") && launchers.length === 0) {
+      w.currentConfigGroup = ["General"];
+      var l = String(w.readConfig("launchers", ""));
+      if (l) launchers = l.split(",");
+    }
+  }
+}
+launchers = launchers.filter(function (x) { return x && x.toLowerCase().indexOf("brave") === -1; });
+launchers.unshift(braveLauncher);
+
+for (var k = 0; k < old.length; k++) old[k].remove();
+
+var panel = new Panel;
+panel.location = "top";
+panel.floating = false;
+panel.height = 2 * Math.ceil(gridUnit * 2.5 / 2);
+
+var kickoff = panel.addWidget("org.kde.plasma.kickoff");
+if (kickoffIcon) { kickoff.currentConfigGroup = ["General"]; kickoff.writeConfig("icon", kickoffIcon); }
+panel.addWidget("org.kde.plasma.pager");
+var tasks = panel.addWidget("org.kde.plasma.icontasks");
+tasks.currentConfigGroup = ["General"];
+tasks.writeConfig("launchers", launchers.join(","));
+panel.addWidget("org.kde.plasma.marginsseparator");
+panel.addWidget("org.kde.plasma.systemtray");
+panel.addWidget("org.kde.plasma.digitalclock");
+panel.addWidget("org.kde.plasma.showdesktop");
+print("panel=" + panel.id + " location=" + panel.location + " floating=" + panel.floating);
+EOF
+)
+  if out=$(qdbus6 org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell.evaluateScript "$js" 2>&1); then
+    ok "Panel recreated (${out//$'\n'/ })"
+  else
+    warn "Could not configure the panel: $out"
+  fi
+}
+
+configure_wallpaper() {
+  step "Wallpaper: Hanabi"
+  if [[ -d $HANABI_WALLPAPER ]] && plasma-apply-wallpaperimage "$HANABI_WALLPAPER" >/dev/null 2>&1; then
+    ok "Wallpaper set to Hanabi"
+  else
+    warn "Could not set the Hanabi wallpaper ($HANABI_WALLPAPER)."
+  fi
+}
+
+configure_shortcuts() {
+  step "Keyboard shortcuts"
+  local f=kglobalshortcutsrc n
+
+  # Meta+Q: close window (and free it from the activity switcher)
+  kset "$f" kwin "Window Close" $'Meta+Q\tAlt+F4,Alt+F4,Close Window'
+  kset "$f" plasmashell "manage activities" "none,Meta+Q,Show Activity Switcher"
+  ok "Meta+Q        -> close window"
+
+  # Meta+1..4: switch virtual desktop (and free them from the task manager)
+  for n in 1 2 3 4; do
+    kset "$f" kwin "Switch to Desktop $n" "Meta+$n"$'\t'"Ctrl+F$n"$'\t'"Meta+F$n,Ctrl+F$n"$'\t'"Meta+F$n,Switch to Desktop $n"
+    kset "$f" plasmashell "activate task manager entry $n" "none,Meta+$n,Activate Task Manager Entry $n"
+  done
+  ok "Meta+1..4     -> switch to desktop 1..4"
+
+  # Meta+Return: Alacritty
+  kset "$f" "services/$ALACRITTY_DESKTOP" _launch "Meta+Return"
+  ok "Meta+Return   -> Alacritty"
+
+  # Meta+B: Brave (Plasma 6.8 binds Meta+B to "Switch Power Profile" by default)
+  kset "$f" org_kde_powerdevil powerProfile $'Battery,Battery\tMeta+B,Switch Power Profile'
+  kset "$f" "services/$BRAVE_DESKTOP" _launch "Meta+B"
+  ok "Meta+B        -> Brave"
+  info "Shortcuts become active after logging out and back in."
+}
+
+# --------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------
+
+summary() {
+  step "Done!"
+  if (( ${#WARNINGS[@]} )); then
+    printf '\n    %sWarnings:%s\n' "$c_yellow" "$c_reset"
+    printf '      - %s\n' "${WARNINGS[@]}"
+  fi
+  printf '\n    A reboot is required for language, login shell and shortcuts to take effect.\n'
+  if confirm "Reboot now?" n; then
+    systemctl reboot
+  fi
 }
 
 main() {
-  local distribution
-  PACKAGE_MANAGER=$(detect_package_manager)
-  distribution=$(get_distribution_name)
-  printf 'Detected distribution: %s\nPackage manager: %s\n\n' "$distribution" "$PACKAGE_MANAGER"
+  printf '%sSetupChamp%s – CachyOS post-install setup\n' "$c_green" "$c_reset"
+  preflight
   update_system
-  select_programs
+  install_packages
+  configure_locale
+  setup_linutil
+  configure_alacritty
+  configure_bash
+  create_github_dir
+  configure_virtual_desktops
+  configure_panel
+  configure_wallpaper
+  configure_shortcuts
+  summary
 }
 
 main "$@"
