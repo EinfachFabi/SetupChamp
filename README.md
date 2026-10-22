@@ -36,11 +36,12 @@ Run it as your normal user from a terminal inside your Plasma session (e.g. Kons
 | System | `pacman -Syu` |
 | Packages | `brave-bin`, `btop`, `bat`, `yay`, `ncdu` (plus `git`, `curl`) |
 | Locale | English UI (`LANG=en_US.UTF-8`), German formats for time, numbers, currency, units, paper, ... (`de_DE.UTF-8`) – system-wide and in Plasma |
-| linutil (Chris Titus Tech) | Runs the linutil entries **Alacritty**, **Bash Prompt** (mybash + starship + Meslo Nerd Font) and **Fastfetch** |
+| linutil (Chris Titus Tech) | Runs the linutil scripts directly in the terminal (no TUI) for **Alacritty**, **Bash Prompt** (mybash + starship + Meslo Nerd Font) and **Fastfetch** |
+| Bash prompt packages | Runs `install_bashrc_support` from the mybash `.bashrc` at the end (zoxide, fzf, trash-cli, multitail, tree, bash-completion, …) |
 | Alacritty | Chris Titus config, starts **maximized**, font size **13** |
 | Bash | Login shell set to bash, Chris Titus prompt with fastfetch, `alias cat='bat --paging=never'` |
 | Folders | `~/Github` |
-| Panel | At the **top**, **not floating**; layout: Start · Virtual desktops (pager) · Task manager (Brave pinned first) · Tray · Clock |
+| Panel | At the **top**, **not floating**, height **36**; layout: Start · Virtual desktops (pager) · Task manager (Brave + Alacritty pinned first, Firefox unpinned) · Tray · Clock |
 | Virtual desktops | 4 desktops in one row |
 | Wallpaper | Hanabi (Plasma 6.8 default, `/usr/share/wallpapers/Next`) |
 
@@ -57,7 +58,7 @@ Conflicting Plasma defaults (activity switcher on `Meta+Q`, task manager entries
 
 ## Notes
 
-- linutil is a TUI: it starts automatically with the right entries selected. When it's done, press **Enter** and then **q**. If you're asked for your sudo password inside linutil, enter it there. If linutil fails, the script offers to run the same linutil scripts without the TUI.
+- The linutil scripts (`alacritty-setup.sh`, `mybash-setup.sh`, `fastfetch-setup.sh`) are cloned from the linutil repo and run directly in the terminal – the linutil TUI is not opened.
 - The existing panel(s) are replaced by one new top panel on the primary screen (pinned apps and the start-menu icon are kept).
 - `~/.bashrc` becomes a small wrapper that sources Chris Titus' mybash (`~/.local/share/mybash/.bashrc`) and adds the SetupChamp aliases.
 - Language, login shell and shortcuts take effect after a reboot / re-login.

@@ -9,15 +9,15 @@
 set -Eeuo pipefail
 
 readonly SCRIPT_NAME=${0##*/}
-readonly LINUTIL_URL="https://github.com/ChrisTitusTech/linutil/releases/latest/download/linutil"
 readonly LINUTIL_REPO="https://github.com/ChrisTitusTech/linutil.git"
-readonly LINUTIL_ENTRIES=("Alacritty" "Bash Prompt" "Fastfetch")
+readonly LINUTIL_SCRIPTS=(alacritty-setup.sh mybash-setup.sh fastfetch-setup.sh)
 readonly HANABI_WALLPAPER="/usr/share/wallpapers/Next" # "Hanabi" = Plasma 6.8 default wallpaper
 readonly UI_LANG="en_US.UTF-8"
 readonly FORMAT_LANG="de_DE.UTF-8"
 readonly FORMAT_CATEGORIES=(LC_ADDRESS LC_MEASUREMENT LC_MONETARY LC_NAME LC_NUMERIC LC_PAPER LC_TELEPHONE LC_TIME)
 readonly PACKAGES=(brave-bin btop bat yay ncdu git curl)
 readonly ALACRITTY_FONT_SIZE="13.0"
+readonly PANEL_HEIGHT=36
 
 WORKDIR=''
 SUDO_KEEPALIVE_PID=''
@@ -200,50 +200,23 @@ linutil_results_ok() {
     [[ -f $HOME/.config/fastfetch/config.jsonc ]]
 }
 
-run_linutil_tui() {
-  local bin="$WORKDIR/linutil" cfg="$WORKDIR/linutil.toml" entries='' e
-  info "Downloading linutil..."
-  curl -fsSL "$LINUTIL_URL" -o "$bin" || return 1
-  chmod +x "$bin"
-
-  for e in "${LINUTIL_ENTRIES[@]}"; do entries+="\"$e\", "; done
-  cat >"$cfg" <<EOF
-auto_execute = [ ${entries%, } ]
-skip_confirmation = true
-size_bypass = true
-EOF
-
-  printf '\n'
-  info "linutil will now run: ${LINUTIL_ENTRIES[*]}"
-  info "  - If asked, enter your sudo password inside linutil."
-  info "  - When the job is finished, press ${c_green}Enter${c_reset} and then ${c_green}q${c_reset} to leave linutil."
-  local dummy
-  read -r -p "    Press Enter to start linutil... " dummy || true
-  # SHELL=bash so the Fastfetch entry configures ~/.bashrc (CachyOS defaults to fish).
-  ( cd "$WORKDIR" && SHELL=/usr/bin/bash "$bin" --config "$cfg" )
-}
-
-run_linutil_headless() {
-  # Fallback: run the very same linutil scripts directly, without the TUI.
+run_linutil_scripts() {
+  # Run the linutil scripts directly in this terminal (no linutil TUI).
   local repo="$WORKDIR/linutil-src" dir script
   info "Cloning linutil scripts..."
   git clone --quiet --depth 1 "$LINUTIL_REPO" "$repo" || return 1
   dir="$repo/core/tabs/applications-setup"
-  for script in alacritty-setup.sh mybash-setup.sh fastfetch-setup.sh; do
+  for script in "${LINUTIL_SCRIPTS[@]}"; do
+    [[ -f $dir/$script ]] || { warn "linutil script not found: $script"; return 1; }
     info "Running linutil script: $script"
+    # SHELL=bash so the Fastfetch script configures ~/.bashrc (CachyOS defaults to fish).
     ( cd "$dir" && SHELL=/usr/bin/bash sh "./$script" ) || return 1
   done
 }
 
 setup_linutil() {
-  step "Installing Alacritty, Chris Titus Bash prompt and Fastfetch via linutil"
-  run_linutil_tui || warn "linutil exited with an error."
-  if ! linutil_results_ok; then
-    warn "linutil did not finish all tasks."
-    if confirm "Run the same linutil scripts without the TUI instead?" y; then
-      run_linutil_headless || die "linutil scripts failed."
-    fi
-  fi
+  step "Installing Alacritty, Chris Titus Bash prompt and Fastfetch via linutil scripts"
+  run_linutil_scripts || die "linutil scripts failed."
   linutil_results_ok || die "Alacritty / Bash prompt / Fastfetch setup is incomplete."
   ok "linutil tasks completed"
 }
@@ -296,6 +269,31 @@ create_github_dir() {
   ok "$HOME/Github"
 }
 
+install_bashrc_support() {
+  # Runs install_bashrc_support() from Chris Titus' mybash .bashrc, which installs the
+  # remaining tools the prompt relies on (zoxide, fzf, trash-cli, multitail, tree, bash-completion, ...).
+  step "Installing remaining Bash prompt packages (mybash install_bashrc_support)"
+  local mybash="$HOME/.local/share/mybash/.bashrc"
+  if [[ ! -f $mybash ]]; then
+    warn "$mybash not found – skipping install_bashrc_support."
+    return 0
+  fi
+  # Separate, non-strict bash: source the mybash rc quietly, then call the function.
+  # stdin stays on the terminal so package manager prompts can be answered.
+  if bash -c '
+      source "$1" >/dev/null 2>&1 || true
+      declare -F install_bashrc_support >/dev/null || exit 127
+      install_bashrc_support
+    ' _ "$mybash"; then
+    ok "install_bashrc_support finished"
+  else
+    case $? in
+      127) warn "install_bashrc_support is not defined in $mybash." ;;
+      *)   warn "install_bashrc_support exited with an error." ;;
+    esac
+  fi
+}
+
 # --------------------------------------------------------------------------
 # KDE Plasma
 # --------------------------------------------------------------------------
@@ -324,10 +322,11 @@ configure_virtual_desktops() {
 }
 
 configure_panel() {
-  step "Panel: top, not floating, pager next to the start button, Brave pinned"
+  step "Panel: top, not floating, height ${PANEL_HEIGHT}, pager next to the start button, Brave + Alacritty pinned"
   local js out
   js=$(cat <<EOF
 var braveLauncher = "applications:${BRAVE_DESKTOP}";
+var alacrittyLauncher = "applications:${ALACRITTY_DESKTOP}";
 var kickoffIcon = "";
 var launchers = [];
 var old = panels();
@@ -346,15 +345,18 @@ for (var i = 0; i < old.length; i++) {
     }
   }
 }
-launchers = launchers.filter(function (x) { return x && x.toLowerCase().indexOf("brave") === -1; });
-launchers.unshift(braveLauncher);
+launchers = launchers.filter(function (x) {
+  var s = x.toLowerCase();
+  return x && s.indexOf("brave") === -1 && s.indexOf("alacritty") === -1 && s.indexOf("firefox") === -1;
+});
+launchers.unshift(braveLauncher, alacrittyLauncher);
 
 for (var k = 0; k < old.length; k++) old[k].remove();
 
 var panel = new Panel;
 panel.location = "top";
 panel.floating = false;
-panel.height = 2 * Math.ceil(gridUnit * 2.5 / 2);
+panel.height = ${PANEL_HEIGHT};
 
 var kickoff = panel.addWidget("org.kde.plasma.kickoff");
 if (kickoffIcon) { kickoff.currentConfigGroup = ["General"]; kickoff.writeConfig("icon", kickoffIcon); }
@@ -442,6 +444,7 @@ main() {
   configure_panel
   configure_wallpaper
   configure_shortcuts
+  install_bashrc_support
   summary
 }
 
