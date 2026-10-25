@@ -10,6 +10,8 @@ cd SetupChamp
 
 Run it as your normal user from a terminal inside your Plasma session (e.g. Konsole). Reboot when it's done.
 
+<img width="2552" height="1432" alt="cachy after setup screenshot" src="https://github.com/user-attachments/assets/45ad00fc-9b49-4851-84f7-6dea78716258" />
+
 ## Requirements
 
 - CachyOS with KDE Plasma 6 (the script aborts on any other distribution)
