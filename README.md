@@ -23,29 +23,38 @@ Run it as your normal user from a terminal inside your Plasma session (e.g. Kons
 
 1. Pre-flight checks (CachyOS, Plasma session, internet, sudo)
 2. System update
-3. Package installation
-4. Locale configuration
-5. linutil: Alacritty, Bash Prompt, Fastfetch
-6. Alacritty and Bash tweaks
-7. `~/Github` folder
-8. Virtual desktops, panel, wallpaper, shortcuts
-9. Summary with warnings and optional reboot
+3. Package installation (`pacman`, `tldr` cache update) & latest Trilium Notes (AUR via `yay`)
+4. Brave configuration (default browser, debloat policy, Bitwarden & Dark Reader extensions, bookmarks bar + GitHub link)
+5. Locale configuration
+6. linutil: Alacritty, Bash Prompt, Fastfetch
+7. Alacritty (default KDE terminal) and Bash tweaks
+8. `~/github` folder
+9. KDE Plasma tweaks (virtual desktops, panel, Wobbly Windows, mouse scroll inversion, power timeouts, Breeze Dark, Dolphin hidden files, wallpaper, shortcuts)
+10. Remaining Bash prompt packages (`install_bashrc_support`)
+11. Cleanup of the cloned `SetupChamp` directory, summary with warnings and optional reboot
 
 ## What it does
 
 | Area | Result |
 |------|--------|
 | System | `pacman -Syu` |
-| Packages | `brave-bin`, `btop`, `bat`, `yay`, `ncdu` (plus `git`, `curl`) |
+| Packages | `brave-bin`, `btop`, `bat`, `yay`, `ncdu`, `tealdeer` (`tldr`) (plus `git`, `curl`) and latest **Trilium Notes** (`triliumnext-bin` via `yay`) |
+| Brave | Set as **default browser**; debloated via managed policy (Rewards, Wallet, VPN, Leo AI, News, Talk, telemetry, built-in password manager disabled); **Bitwarden** & **Dark Reader** installed and pinned to the toolbar; bookmarks bar enabled with a **GitHub** link |
 | Locale | English UI (`LANG=en_US.UTF-8`), German formats for time, numbers, currency, units, paper, ... (`de_DE.UTF-8`) – system-wide and in Plasma |
 | linutil (Chris Titus Tech) | Runs the linutil scripts directly in the terminal (no TUI) for **Alacritty**, **Bash Prompt** (mybash + starship + Meslo Nerd Font) and **Fastfetch** |
 | Bash prompt packages | Runs `install_bashrc_support` from the mybash `.bashrc` at the end (zoxide, fzf, trash-cli, multitail, tree, bash-completion, …) |
-| Alacritty | Chris Titus config, starts **maximized**, font size **13** |
+| Alacritty | Chris Titus config, starts **maximized**, font size **13**, set as **default KDE terminal** |
 | Bash | Login shell set to bash, Chris Titus prompt with fastfetch, `alias cat='bat --paging=never'` |
-| Folders | `~/Github` |
-| Panel | At the **top**, **not floating**, height **36**; layout: Start · Virtual desktops (pager) · Task manager (Brave + Alacritty pinned first, Firefox unpinned) · Tray · Clock |
+| Folders | `~/github` |
+| Panel | At the **top**, **not floating**, height **36**; layout: Start · Virtual desktops (pager) · Task manager (**Brave**, **Alacritty**, **KWrite**, **Trilium Notes** pinned; Firefox & System Settings unpinned) · Tray · Clock |
 | Virtual desktops | 4 desktops in one row |
+| Desktop effects | **Wobbly Windows** enabled |
+| Appearance | **Breeze Dark** color scheme |
+| Dolphin | Shows **hidden files** by default across all folders |
+| Mouse | Inverted scroll direction (natural scrolling) enabled |
+| Power management | Extended display timeouts (AC: dim 10 min / off 20 min; Battery: dim 5 min / off 10 min) |
 | Wallpaper | Hanabi (Plasma 6.8 default, `/usr/share/wallpapers/Next`) |
+| Cleanup | Removes the cloned `SetupChamp` folder after a successful run |
 
 ### Shortcuts
 
@@ -61,8 +70,10 @@ Conflicting Plasma defaults (activity switcher on `Meta+Q`, task manager entries
 ## Notes
 
 - The linutil scripts (`alacritty-setup.sh`, `mybash-setup.sh`, `fastfetch-setup.sh`) are cloned from the linutil repo and run directly in the terminal – the linutil TUI is not opened.
-- The existing panel(s) are replaced by one new top panel on the primary screen (pinned apps and the start-menu icon are kept).
+- Brave debloat settings, bookmarks bar and extensions (Bitwarden, Dark Reader) are configured via `/etc/brave/policies/managed/setupchamp.json`; extensions are downloaded automatically on first launch.
+- The existing panel(s) are replaced by one new top panel on the primary screen (start-menu icon and remaining pinned apps are kept; Firefox and System Settings are unpinned).
 - `~/.bashrc` becomes a small wrapper that sources Chris Titus' mybash (`~/.local/share/mybash/.bashrc`) and adds the SetupChamp aliases.
 - Language, login shell and shortcuts take effect after a reboot / re-login.
 - Existing Alacritty config is backed up by linutil to `~/.config/alacritty-bak`, an existing `~/.bashrc` to `~/.bashrc.bak`.
+- After a successful run, the cloned `SetupChamp` directory is removed automatically.
 - The script is safe to re-run.

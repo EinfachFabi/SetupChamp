@@ -9,20 +9,32 @@
 set -Eeuo pipefail
 
 readonly SCRIPT_NAME=${0##*/}
+readonly SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 readonly LINUTIL_REPO="https://github.com/ChrisTitusTech/linutil.git"
 readonly LINUTIL_SCRIPTS=(alacritty-setup.sh mybash-setup.sh fastfetch-setup.sh)
 readonly HANABI_WALLPAPER="/usr/share/wallpapers/Next" # "Hanabi" = Plasma 6.8 default wallpaper
 readonly UI_LANG="en_US.UTF-8"
 readonly FORMAT_LANG="de_DE.UTF-8"
 readonly FORMAT_CATEGORIES=(LC_ADDRESS LC_MEASUREMENT LC_MONETARY LC_NAME LC_NUMERIC LC_PAPER LC_TELEPHONE LC_TIME)
-readonly PACKAGES=(brave-bin btop bat yay ncdu git curl)
+readonly PACKAGES=(brave-bin btop bat yay ncdu git curl tealdeer)
+readonly TRILIUM_AUR_PKG="triliumnext-bin"
 readonly ALACRITTY_FONT_SIZE="13.0"
 readonly PANEL_HEIGHT=36
+readonly AC_DIM_SEC=600   # 10 min before dimming on AC
+readonly AC_OFF_SEC=1200  # 20 min before turning display off on AC
+readonly BAT_DIM_SEC=300  # 5 min before dimming on battery
+readonly BAT_OFF_SEC=600  # 10 min before turning display off on battery
+
+# Chrome Web Store extension IDs for Brave
+readonly EXT_BITWARDEN="nngceckbapebfimnlniiiahkandclblb"
+readonly EXT_DARKREADER="eimadpbcbfnmbkopoojfekhnkhdbieeh"
 
 WORKDIR=''
 SUDO_KEEPALIVE_PID=''
 BRAVE_DESKTOP='brave-browser.desktop'
 ALACRITTY_DESKTOP='Alacritty.desktop'
+KWRITE_DESKTOP='org.kde.kwrite.desktop'
+TRILIUM_DESKTOP='triliumnext.desktop'
 declare -a WARNINGS=()
 
 # --------------------------------------------------------------------------
@@ -54,7 +66,7 @@ trap 'die "Command failed on line $LINENO: $BASH_COMMAND"' ERR
 
 kset() { # kset <file> <group>[/<subgroup>...] <key> <value>
   local file=$1 groups=$2 key=$3 value=$4 g
-  local -a args=(--file "$file") group_list=()
+  local -a args=(--file "$file" --notify) group_list=()
   IFS='/' read -r -a group_list <<<"$groups"
   for g in "${group_list[@]}"; do args+=(--group "$g"); done
   kwriteconfig6 "${args[@]}" --key "$key" -- "$value"
@@ -150,7 +162,152 @@ install_packages() {
     f=$(find /usr/share/applications -maxdepth 1 -iname 'brave*.desktop' -printf '%f\n' 2>/dev/null | head -n 1)
     [[ -n $f ]] && BRAVE_DESKTOP=$f || warn "Brave desktop file not found."
   fi
+  # Pre-populate tealdeer's local tldr cache so `tldr` works immediately.
+  if command -v tldr >/dev/null 2>&1; then
+    tldr --update >/dev/null 2>&1 || true
+  fi
   ok "Packages installed (Brave launcher: $BRAVE_DESKTOP)"
+}
+
+install_trilium() {
+  step "Installing latest Trilium Notes ($TRILIUM_AUR_PKG via yay)"
+  if yay -S --needed --noconfirm "$TRILIUM_AUR_PKG"; then
+    local f
+    if [[ ! -f /usr/share/applications/$TRILIUM_DESKTOP ]]; then
+      f=$(find /usr/share/applications -maxdepth 1 -iname '*trilium*.desktop' -printf '%f\n' 2>/dev/null | head -n 1)
+      [[ -n $f ]] && TRILIUM_DESKTOP=$f || warn "Trilium desktop file not found."
+    fi
+    ok "Trilium Notes installed (launcher: $TRILIUM_DESKTOP)"
+  else
+    warn "Could not install $TRILIUM_AUR_PKG."
+  fi
+}
+
+configure_brave() {
+  step "Configuring Brave (debloat, extensions, bookmarks bar + GitHub link)"
+  local policy_dir="/etc/brave/policies/managed"
+  local policy_file="$policy_dir/setupchamp.json"
+
+  # Write managed Brave policy to remove bloat, show the bookmarks bar,
+  # and auto-install + pin Bitwarden and Dark Reader to the toolbar.
+  sudo mkdir -p "$policy_dir"
+  sudo tee "$policy_file" >/dev/null <<EOF
+{
+  "BraveRewardsDisabled": true,
+  "BraveWalletDisabled": true,
+  "BraveVPNDisabled": true,
+  "BraveAIChatEnabled": false,
+  "BraveNewsDisabled": true,
+  "BraveTalkDisabled": true,
+  "BraveP3AEnabled": false,
+  "BraveStatsPingEnabled": false,
+  "BraveWebDiscoveryEnabled": false,
+  "PasswordManagerEnabled": false,
+  "BookmarkBarEnabled": true,
+  "ExtensionSettings": {
+    "${EXT_BITWARDEN}": {
+      "installation_mode": "normal_installed",
+      "update_url": "https://clients2.google.com/service/update2/crx",
+      "toolbar_pin": "force_pinned"
+    },
+    "${EXT_DARKREADER}": {
+      "installation_mode": "normal_installed",
+      "update_url": "https://clients2.google.com/service/update2/crx",
+      "toolbar_pin": "force_pinned"
+    }
+  }
+}
+EOF
+  ok "Brave policy written: $policy_file"
+
+  # Add GitHub directly to the default profile's bookmarks bar.
+  local profile_dir="$HOME/.config/BraveSoftware/Brave-Browser/Default"
+  local bookmarks_file="$profile_dir/Bookmarks"
+  mkdir -p "$profile_dir"
+
+  if [[ ! -f $bookmarks_file ]]; then
+    cat >"$bookmarks_file" <<'EOF'
+{
+  "roots": {
+    "bookmark_bar": {
+      "children": [
+        {
+          "date_added": "13300000000000000",
+          "guid": "00000000-0000-4000-a000-000000000001",
+          "id": "5",
+          "name": "GitHub",
+          "type": "url",
+          "url": "https://github.com/"
+        }
+      ],
+      "date_added": "13300000000000000",
+      "date_modified": "13300000000000000",
+      "guid": "0bc5d13f-2cba-5d74-951f-3f233fe6c908",
+      "id": "1",
+      "name": "Bookmarks",
+      "type": "folder"
+    },
+    "other": {
+      "children": [],
+      "date_added": "13300000000000000",
+      "date_modified": "0",
+      "guid": "82b081ec-3dd3-529c-8475-ab6c344590dd",
+      "id": "2",
+      "name": "Other Bookmarks",
+      "type": "folder"
+    },
+    "synced": {
+      "children": [],
+      "date_added": "13300000000000000",
+      "date_modified": "0",
+      "guid": "4cf2e351-0e85-532b-bb37-df045d8f8d0f",
+      "id": "3",
+      "name": "Mobile Bookmarks",
+      "type": "folder"
+    }
+  },
+  "version": 1
+}
+EOF
+    ok "GitHub bookmark added to Brave bookmarks bar"
+  elif ! grep -q 'https://github.com' "$bookmarks_file"; then
+    if command -v python3 >/dev/null 2>&1; then
+      python3 - "$bookmarks_file" <<'PY'
+import json, sys, uuid
+
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+
+bar = data.setdefault("roots", {}).setdefault("bookmark_bar", {})
+children = bar.setdefault("children", [])
+children.append({
+    "date_added": "13300000000000000",
+    "guid": str(uuid.uuid4()),
+    "id": str(len(children) + 100),
+    "name": "GitHub",
+    "type": "url",
+    "url": "https://github.com/",
+})
+data.pop("checksum", None)
+
+with open(path, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+PY
+      ok "GitHub bookmark appended to existing Brave bookmarks"
+    else
+      warn "Brave Bookmarks file already exists and python3 is unavailable – skipping GitHub bookmark."
+    fi
+  else
+    ok "GitHub bookmark already present in Brave"
+  fi
+
+  # Set Brave as the default web browser (XDG + KDE).
+  if command -v xdg-settings >/dev/null 2>&1; then
+    xdg-settings set default-web-browser "$BRAVE_DESKTOP" 2>/dev/null || true
+  fi
+  kset kdeglobals General BrowserApplication "$BRAVE_DESKTOP"
+  ok "Brave set as default browser"
 }
 
 # --------------------------------------------------------------------------
@@ -232,6 +389,11 @@ configure_alacritty() {
   toml_set "$cfg" window startup_mode '"Maximized"'
   toml_set "$cfg" font size "$ALACRITTY_FONT_SIZE"
   ok "Alacritty config updated: $cfg"
+
+  # Set Alacritty as the default terminal emulator in KDE.
+  kset kdeglobals General TerminalApplication alacritty
+  kset kdeglobals General TerminalService "$ALACRITTY_DESKTOP"
+  ok "Alacritty set as default KDE terminal"
 }
 
 configure_bash() {
@@ -264,9 +426,9 @@ EOF
 }
 
 create_github_dir() {
-  step "Creating ~/Github"
-  mkdir -p "$HOME/Github"
-  ok "$HOME/Github"
+  step "Creating ~/github"
+  mkdir -p "$HOME/github"
+  ok "$HOME/github"
 }
 
 install_bashrc_support() {
@@ -322,11 +484,20 @@ configure_virtual_desktops() {
 }
 
 configure_panel() {
-  step "Panel: top, not floating, height ${PANEL_HEIGHT}, pager next to the start button, Brave + Alacritty pinned"
+  step "Panel: top, not floating, height ${PANEL_HEIGHT}, Brave + Alacritty + KWrite + Trilium pinned, Settings unpinned"
+  local -a pinned=("applications:${BRAVE_DESKTOP}" "applications:${ALACRITTY_DESKTOP}")
+  [[ -f /usr/share/applications/$KWRITE_DESKTOP ]] && pinned+=("applications:${KWRITE_DESKTOP}")
+  [[ -f /usr/share/applications/$TRILIUM_DESKTOP ]] && pinned+=("applications:${TRILIUM_DESKTOP}")
+
+  # Build a JS array literal of the pinned launchers.
+  local pinned_js='' item
+  for item in "${pinned[@]}"; do
+    pinned_js+="${pinned_js:+, }\"$item\""
+  done
+
   local js out
   js=$(cat <<EOF
-var braveLauncher = "applications:${BRAVE_DESKTOP}";
-var alacrittyLauncher = "applications:${ALACRITTY_DESKTOP}";
+var pinnedLaunchers = [${pinned_js}];
 var kickoffIcon = "";
 var launchers = [];
 var old = panels();
@@ -345,11 +516,18 @@ for (var i = 0; i < old.length; i++) {
     }
   }
 }
+// Remove Firefox, System Settings, and any duplicates of our pinned apps.
 launchers = launchers.filter(function (x) {
   var s = x.toLowerCase();
-  return x && s.indexOf("brave") === -1 && s.indexOf("alacritty") === -1 && s.indexOf("firefox") === -1;
+  return x &&
+    s.indexOf("brave") === -1 &&
+    s.indexOf("alacritty") === -1 &&
+    s.indexOf("firefox") === -1 &&
+    s.indexOf("kwrite") === -1 &&
+    s.indexOf("trilium") === -1 &&
+    s.indexOf("systemsettings") === -1;
 });
-launchers.unshift(braveLauncher, alacrittyLauncher);
+launchers = pinnedLaunchers.concat(launchers);
 
 for (var k = 0; k < old.length; k++) old[k].remove();
 
@@ -370,12 +548,107 @@ panel.addWidget("org.kde.plasma.digitalclock");
 panel.addWidget("org.kde.plasma.showdesktop");
 print("panel=" + panel.id + " location=" + panel.location + " floating=" + panel.floating);
 EOF
-)
+  )
   if out=$(qdbus6 org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell.evaluateScript "$js" 2>&1); then
     ok "Panel recreated (${out//$'\n'/ })"
   else
     warn "Could not configure the panel: $out"
   fi
+}
+
+configure_kwin_effects() {
+  step "KWin effects: enabling Wobbly Windows"
+  kset kwinrc Plugins wobblywindowsEnabled true
+  qdbus6 org.kde.KWin /KWin reconfigure >/dev/null 2>&1 || true
+  ok "Wobbly Windows enabled"
+}
+
+configure_mouse() {
+  step "Mouse: inverting scroll direction (natural scrolling)"
+  # Fallback for X11 / generic mouse config.
+  kset kcminputrc Mouse NaturalScroll true
+
+  # Wayland: update every connected mouse (pointer, non-touchpad) via KWin D-Bus
+  # and persist each device's libinput entry in kcminputrc.
+  local dev devices is_pointer is_touchpad supports_nat vendor product name count=0
+  if devices=$(qdbus6 org.kde.KWin /org/kde/KWin/InputDevice \
+      org.freedesktop.DBus.Properties.Get org.kde.KWin.InputDeviceManager devicesSysNames 2>/dev/null); then
+    for dev in $devices; do
+      local path="/org/kde/KWin/InputDevice/$dev"
+      local iface="org.kde.KWin.InputDevice"
+      is_pointer=$(qdbus6 org.kde.KWin "$path" org.freedesktop.DBus.Properties.Get "$iface" pointer 2>/dev/null || echo false)
+      is_touchpad=$(qdbus6 org.kde.KWin "$path" org.freedesktop.DBus.Properties.Get "$iface" touchpad 2>/dev/null || echo false)
+      supports_nat=$(qdbus6 org.kde.KWin "$path" org.freedesktop.DBus.Properties.Get "$iface" supportsNaturalScroll 2>/dev/null || echo false)
+
+      if [[ $is_pointer == true && $is_touchpad == false && $supports_nat == true ]]; then
+        busctl --user set-property org.kde.KWin "$path" "$iface" naturalScroll b true 2>/dev/null || true
+        vendor=$(qdbus6 org.kde.KWin "$path" org.freedesktop.DBus.Properties.Get "$iface" vendor 2>/dev/null || echo "")
+        product=$(qdbus6 org.kde.KWin "$path" org.freedesktop.DBus.Properties.Get "$iface" product 2>/dev/null || echo "")
+        name=$(qdbus6 org.kde.KWin "$path" org.freedesktop.DBus.Properties.Get "$iface" name 2>/dev/null || echo "")
+        if [[ -n $vendor && -n $product && -n $name ]]; then
+          kwriteconfig6 --file kcminputrc --notify \
+            --group Libinput --group "$vendor" --group "$product" --group "$name" \
+            --key NaturalScroll -- true
+        fi
+        count=$((count + 1))
+      fi
+    done
+  fi
+
+  if (( count > 0 )); then
+    ok "Inverted scroll direction enabled for $count mouse device(s)"
+  else
+    ok "Inverted scroll direction written to kcminputrc (no live Wayland mouse detected)"
+  fi
+}
+
+configure_power() {
+  step "Power management: extending display dim and turn-off timeouts"
+  # AC power: dim after 10 min, turn off after 20 min.
+  kset powerdevilrc AC/Display DimDisplayWhenIdle true
+  kset powerdevilrc AC/Display DimDisplayIdleTimeoutSec "$AC_DIM_SEC"
+  kset powerdevilrc AC/Display TurnOffDisplayWhenIdle true
+  kset powerdevilrc AC/Display TurnOffDisplayIdleTimeoutSec "$AC_OFF_SEC"
+
+  # Battery power: dim after 5 min, turn off after 10 min.
+  kset powerdevilrc Battery/Display DimDisplayWhenIdle true
+  kset powerdevilrc Battery/Display DimDisplayIdleTimeoutSec "$BAT_DIM_SEC"
+  kset powerdevilrc Battery/Display TurnOffDisplayWhenIdle true
+  kset powerdevilrc Battery/Display TurnOffDisplayIdleTimeoutSec "$BAT_OFF_SEC"
+
+  ok "Display timeouts set (AC: dim $((AC_DIM_SEC / 60))m / off $((AC_OFF_SEC / 60))m, Battery: dim $((BAT_DIM_SEC / 60))m / off $((BAT_OFF_SEC / 60))m)"
+}
+
+configure_dark_mode() {
+  step "Appearance: applying Breeze Dark color scheme"
+  if command -v plasma-apply-colorscheme >/dev/null 2>&1 &&
+      plasma-apply-colorscheme BreezeDark >/dev/null 2>&1; then
+    ok "Color scheme set to Breeze Dark"
+  else
+    warn "Could not apply Breeze Dark color scheme."
+  fi
+}
+
+configure_dolphin() {
+  step "Dolphin: showing hidden files by default"
+  local view_dir="$HOME/.local/share/dolphin/view_properties/global"
+  local ts props
+  ts=$(date +%Y,%m,%d,%H,%M,%S.%3N)
+  props=$(printf '[Dolphin]\nTimestamp=%s\nVersion=4\n\n[Settings]\nHiddenFilesShown=true\n' "$ts")
+
+  # Use one common view style across all folders.
+  kset dolphinrc General GlobalViewProps true
+  mkdir -p "$view_dir"
+
+  # Write both the .directory fallback and the Plasma 6 xattr metadata.
+  printf '%s' "$props" >"$view_dir/.directory"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os, sys; os.setxattr(sys.argv[1], "user.kde.fm.viewproperties#1", sys.argv[2].encode())' \
+      "$view_dir" "$props" 2>/dev/null || true
+  elif command -v setfattr >/dev/null 2>&1; then
+    setfattr -n 'user.kde.fm.viewproperties#1' -v "$props" "$view_dir" 2>/dev/null || true
+  fi
+  ok "Dolphin configured to show hidden files"
 }
 
 configure_wallpaper() {
@@ -418,6 +691,17 @@ configure_shortcuts() {
 # Main
 # --------------------------------------------------------------------------
 
+remove_setupchamp_dir() {
+  # Remove the cloned SetupChamp repository folder after a successful setup.
+  if [[ -d $SCRIPT_DIR && -d $SCRIPT_DIR/.git && -f $SCRIPT_DIR/setupchamp.sh &&
+        ${SCRIPT_DIR##*/} == SetupChamp && $SCRIPT_DIR != "$HOME" && $SCRIPT_DIR != / ]]; then
+    step "Removing cloned SetupChamp directory ($SCRIPT_DIR)"
+    cd "$HOME"
+    rm -rf -- "$SCRIPT_DIR"
+    ok "Removed $SCRIPT_DIR"
+  fi
+}
+
 summary() {
   step "Done!"
   if (( ${#WARNINGS[@]} )); then
@@ -435,6 +719,8 @@ main() {
   preflight
   update_system
   install_packages
+  install_trilium
+  configure_brave
   configure_locale
   setup_linutil
   configure_alacritty
@@ -442,9 +728,15 @@ main() {
   create_github_dir
   configure_virtual_desktops
   configure_panel
+  configure_kwin_effects
+  configure_mouse
+  configure_power
+  configure_dark_mode
+  configure_dolphin
   configure_wallpaper
   configure_shortcuts
   install_bashrc_support
+  remove_setupchamp_dir
   summary
 }
 
