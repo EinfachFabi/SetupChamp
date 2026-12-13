@@ -11,14 +11,13 @@ set -Eeuo pipefail
 readonly SCRIPT_NAME=${0##*/}
 readonly SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 readonly LINUTIL_REPO="https://github.com/ChrisTitusTech/linutil.git"
-readonly LINUTIL_SCRIPTS=(alacritty-setup.sh mybash-setup.sh fastfetch-setup.sh)
+readonly LINUTIL_SCRIPTS=(mybash-setup.sh fastfetch-setup.sh)
 readonly HANABI_WALLPAPER="/usr/share/wallpapers/Next" # "Hanabi" = Plasma 6.8 default wallpaper
 readonly UI_LANG="en_US.UTF-8"
 readonly FORMAT_LANG="de_DE.UTF-8"
 readonly FORMAT_CATEGORIES=(LC_ADDRESS LC_MEASUREMENT LC_MONETARY LC_NAME LC_NUMERIC LC_PAPER LC_TELEPHONE LC_TIME)
-readonly PACKAGES=(brave-bin btop bat yay ncdu git curl tealdeer)
+readonly PACKAGES=(brave-bin btop bat yay ncdu git curl tealdeer kitty)
 readonly TRILIUM_AUR_PKG="triliumnext-bin"
-readonly ALACRITTY_FONT_SIZE="13.0"
 readonly PANEL_HEIGHT=36
 readonly AC_DIM_SEC=600   # 10 min before dimming on AC
 readonly AC_OFF_SEC=1200  # 20 min before turning display off on AC
@@ -32,7 +31,7 @@ readonly EXT_DARKREADER="eimadpbcbfnmbkopoojfekhnkhdbieeh"
 WORKDIR=''
 SUDO_KEEPALIVE_PID=''
 BRAVE_DESKTOP='brave-browser.desktop'
-ALACRITTY_DESKTOP='Alacritty.desktop'
+KITTY_DESKTOP='kitty.desktop'
 KWRITE_DESKTOP='org.kde.kwrite.desktop'
 TRILIUM_DESKTOP='triliumnext.desktop'
 declare -a WARNINGS=()
@@ -70,39 +69,6 @@ kset() { # kset <file> <group>[/<subgroup>...] <key> <value>
   IFS='/' read -r -a group_list <<<"$groups"
   for g in "${group_list[@]}"; do args+=(--group "$g"); done
   kwriteconfig6 "${args[@]}" --key "$key" -- "$value"
-}
-
-# toml_set <file> <section> <key> <value>
-# Sets key=value inside [section]; replaces an existing key or inserts it.
-toml_set() {
-  local file=$1 section=$2 key=$3 value=$4 tmp
-  tmp=$(mktemp)
-  awk -v sec="[$section]" -v key="$key" -v val="$value" '
-    function header(s,   l) { l = s; gsub(/[[:space:]]/, "", l); return (l ~ /^\[.*\]$/) ? l : "" }
-    function is_key(s) { return s ~ ("^[[:space:]]*" key "[[:space:]]*=") }
-    # Pass 1: does the section exist, and does it already contain the key?
-    NR == FNR {
-      h = header($0)
-      if (h != "") { insec = (h == sec); if (insec) has_sec = 1 }
-      else if (insec && is_key($0)) has_key = 1
-      next
-    }
-    # Pass 2: rewrite
-    FNR == 1 { insec = 0 }
-    {
-      h = header($0)
-      if (h != "") {
-        insec = (h == sec); print
-        if (insec && !has_key) print key " = " val
-        next
-      }
-      if (insec && is_key($0)) { if (!done) print key " = " val; done = 1; next }
-      print
-    }
-    END { if (!has_sec) printf "\n%s\n%s = %s\n", sec, key, val }
-  ' "$file" "$file" >"$tmp"
-  cat "$tmp" >"$file"
-  rm -f "$tmp"
 }
 
 # --------------------------------------------------------------------------
@@ -345,13 +311,11 @@ configure_locale() {
 }
 
 # --------------------------------------------------------------------------
-# linutil (Chris Titus Tech): Alacritty, Bash Prompt, Fastfetch
+# linutil (Chris Titus Tech): Bash Prompt, Fastfetch
 # --------------------------------------------------------------------------
 
 linutil_results_ok() {
-  command -v alacritty >/dev/null 2>&1 &&
-    [[ -f $HOME/.config/alacritty/alacritty.toml ]] &&
-    [[ -f $HOME/.local/share/mybash/.bashrc ]] &&
+  [[ -f $HOME/.local/share/mybash/.bashrc ]] &&
     command -v starship >/dev/null 2>&1 &&
     command -v fastfetch >/dev/null 2>&1 &&
     [[ -f $HOME/.config/fastfetch/config.jsonc ]]
@@ -372,28 +336,114 @@ run_linutil_scripts() {
 }
 
 setup_linutil() {
-  step "Installing Alacritty, Chris Titus Bash prompt and Fastfetch via linutil scripts"
+  step "Installing Chris Titus Bash prompt and Fastfetch via linutil scripts"
   run_linutil_scripts || die "linutil scripts failed."
-  linutil_results_ok || die "Alacritty / Bash prompt / Fastfetch setup is incomplete."
+  linutil_results_ok || die "Bash prompt / Fastfetch setup is incomplete."
   ok "linutil tasks completed"
 }
 
-configure_alacritty() {
-  step "Configuring Alacritty (maximized, font size ${ALACRITTY_FONT_SIZE%.0})"
-  local cfg="$HOME/.config/alacritty/alacritty.toml"
-  # linutil ships nordic.toml, but CTT's alacritty.toml imports active-theme.toml (dwm-titus only).
-  sed -i \
-    -e 's|active-theme\.toml|nordic.toml|' \
-    -e '/^[[:space:]]*working_directory[[:space:]]*=[[:space:]]*"None"/d' \
-    "$cfg"
-  toml_set "$cfg" window startup_mode '"Maximized"'
-  toml_set "$cfg" font size "$ALACRITTY_FONT_SIZE"
-  ok "Alacritty config updated: $cfg"
+configure_kitty() {
+  step "Configuring Kitty (Nord theme, blur, splits, default KDE terminal)"
+  local cfg_dir="$HOME/.config/kitty"
+  local cfg="$cfg_dir/kitty.conf"
+  mkdir -p "$cfg_dir"
+  if [[ -f $cfg && ! -f ${cfg}.bak ]]; then
+    cp "$cfg" "${cfg}.bak"
+  fi
+  cat >"$cfg" <<'EOF'
+# Kitty config – angeglichen an Alacritty (Nord-Theme, ohne Rahmen, Blur, Splits)
 
-  # Set Alacritty as the default terminal emulator in KDE.
-  kset kdeglobals General TerminalApplication alacritty
-  kset kdeglobals General TerminalService "$ALACRITTY_DESKTOP"
-  ok "Alacritty set as default KDE terminal"
+# --- Schriftart (wie Alacritty) ---
+font_family      family="MesloLGS Nerd Font Mono" style=Regular
+bold_font        family="MesloLGS Nerd Font Mono" style=Bold
+italic_font      family="MesloLGS Nerd Font Mono" style=Italic
+bold_italic_font family="MesloLGS Nerd Font Mono" style="Bold Italic"
+font_size        11.0
+
+# --- Fenster, Transparenz & Blur ---
+hide_window_decorations yes
+background_opacity      0.9
+background_blur         32
+window_padding_width    10
+confirm_os_window_close 0
+enable_audio_bell       no
+
+# --- Cursor (wie Alacritty) ---
+cursor_shape          beam
+cursor_blink_interval 0
+
+# --- Shell (wie Alacritty) ---
+shell /bin/bash -l
+
+# --- Farben (aus ~/.config/alacritty/active-theme.toml – Nord) ---
+background            #2E3440
+foreground            #D8DEE9
+cursor                #81A1C1
+cursor_text_color     #2E3440
+selection_background  #4C566A
+selection_foreground  #ECEFF4
+
+# Normal colors
+color0  #3B4252
+color1  #BF616A
+color2  #A3BE8C
+color3  #EBCB8B
+color4  #81A1C1
+color5  #B48EAD
+color6  #88C0D0
+color7  #E5E9F0
+
+# Bright colors
+color8  #4C566A
+color9  #BF616A
+color10 #A3BE8C
+color11 #EBCB8B
+color12 #81A1C1
+color13 #B48EAD
+color14 #8FBCBB
+color15 #ECEFF4
+
+# --- Splits & dezente Trennlinien ---
+enabled_layouts       splits,stack
+draw_minimal_borders  yes
+window_border_width   1pt
+active_border_color   #81A1C1
+inactive_border_color #3B4252
+
+# --- Tab-Leiste (nur sichtbar ab 2 Tabs, im Nord-Look) ---
+tab_bar_min_tabs      2
+tab_bar_style         powerline
+active_tab_foreground   #2E3440
+active_tab_background   #81A1C1
+inactive_tab_foreground #D8DEE9
+inactive_tab_background #3B4252
+
+# --- Split-Shortcuts ---
+# Split nach rechts (vertikale Teilung) im aktuellen Ordner
+map ctrl+shift+r launch --location=vsplit --cwd=current
+# Split nach unten (horizontale Teilung) im aktuellen Ordner
+map ctrl+shift+d launch --location=hsplit --cwd=current
+# Split schließen (alternativ Strg+d / exit)
+map ctrl+shift+w close_window
+
+# Zwischen Splits wechseln mit Alt + Pfeiltasten
+map alt+left  neighboring_window left
+map alt+right neighboring_window right
+map alt+up    neighboring_window up
+map alt+down  neighboring_window down
+
+# Aktuellen Split kurzzeitig auf Vollbild zoomen / zurück
+map ctrl+shift+z toggle_layout stack
+
+# Terminal inkl. Scrollback komplett leeren (ohne "clear" tippen)
+map ctrl+shift+k clear_terminal to_cursor active
+EOF
+  ok "Kitty config written: $cfg"
+
+  # Set Kitty as the default terminal emulator in KDE.
+  kset kdeglobals General TerminalApplication kitty
+  kset kdeglobals General TerminalService "$KITTY_DESKTOP"
+  ok "Kitty set as default KDE terminal"
 }
 
 configure_bash() {
@@ -484,8 +534,8 @@ configure_virtual_desktops() {
 }
 
 configure_panel() {
-  step "Panel: top, not floating, height ${PANEL_HEIGHT}, Brave + Alacritty + KWrite + Trilium pinned, Settings unpinned"
-  local -a pinned=("applications:${BRAVE_DESKTOP}" "applications:${ALACRITTY_DESKTOP}")
+  step "Panel: top, not floating, height ${PANEL_HEIGHT}, Brave + Kitty + KWrite + Trilium pinned, Settings unpinned"
+  local -a pinned=("applications:${BRAVE_DESKTOP}" "applications:${KITTY_DESKTOP}")
   [[ -f /usr/share/applications/$KWRITE_DESKTOP ]] && pinned+=("applications:${KWRITE_DESKTOP}")
   [[ -f /usr/share/applications/$TRILIUM_DESKTOP ]] && pinned+=("applications:${TRILIUM_DESKTOP}")
 
@@ -521,7 +571,7 @@ launchers = launchers.filter(function (x) {
   var s = x.toLowerCase();
   return x &&
     s.indexOf("brave") === -1 &&
-    s.indexOf("alacritty") === -1 &&
+    s.indexOf("kitty") === -1 &&
     s.indexOf("firefox") === -1 &&
     s.indexOf("kwrite") === -1 &&
     s.indexOf("trilium") === -1 &&
@@ -676,9 +726,9 @@ configure_shortcuts() {
   done
   ok "Meta+1..4     -> switch to desktop 1..4"
 
-  # Meta+Return: Alacritty
-  kset "$f" "services/$ALACRITTY_DESKTOP" _launch "Meta+Return"
-  ok "Meta+Return   -> Alacritty"
+  # Meta+Return: Kitty
+  kset "$f" "services/$KITTY_DESKTOP" _launch "Meta+Return"
+  ok "Meta+Return   -> Kitty"
 
   # Meta+B: Brave (Plasma 6.8 binds Meta+B to "Switch Power Profile" by default)
   kset "$f" org_kde_powerdevil powerProfile $'Battery,Battery\tMeta+B,Switch Power Profile'
@@ -723,7 +773,7 @@ main() {
   configure_brave
   configure_locale
   setup_linutil
-  configure_alacritty
+  configure_kitty
   configure_bash
   create_github_dir
   configure_virtual_desktops
